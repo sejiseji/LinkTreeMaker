@@ -1,0 +1,5 @@
+# Reports may contain real file names and paths.
+FolderFileTree.hta
+FolderFileTree.txt
+FolderFileTree.refresh.*
+FolderFileTree.latest.snapshot
