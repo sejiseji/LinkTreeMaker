@@ -70,23 +70,18 @@ function ConvertTo-HtmlText($text) {
     [System.Web.HttpUtility]::HtmlEncode($text)
 }
 
-function ConvertTo-ClickPath($path) {
-    # JavaScriptの文字列にしてから、HTMLの属性値としてエスケープする。
-    ConvertTo-HtmlText ([System.Web.HttpUtility]::JavaScriptStringEncode($path))
+function ConvertTo-DataString([string]$value) {
+    # script 要素の終了タグとして解釈されない JSON 文字列を作る。
+    $encoded = [System.Web.HttpUtility]::JavaScriptStringEncode($value, $true)
+    $encoded.Replace('<', '\u003c').Replace([string][char]0x2028, '\u2028').Replace([string][char]0x2029, '\u2029')
 }
 
-$addedConsole = @()
-$addedHtml = @()
-$updatedConsole = @()
-$updatedHtml = @()
-$editingHtml = @()
-# 行の余白は先頭リンクに委ねる。格納先は個別のリンクのまま。
-$clickableRow = 'class="click-row" onclick="openRow(event, this)" onfocusin="setFocusedRow(this, true)" onfocusout="setFocusedRow(this, false)"'
-
+$rows = New-Object 'System.Collections.Generic.List[string]'
+$added = New-Object 'System.Collections.Generic.List[object]'
+$updated = New-Object 'System.Collections.Generic.List[object]'
+$addedConsole = New-Object 'System.Collections.Generic.List[string]'
+$updatedConsole = New-Object 'System.Collections.Generic.List[string]'
 $escape = [char]27
-$lastBranch = [char]0x2514 + [char]0x2500 + [char]0x2500 + ' '
-$midBranch = [char]0x251C + [char]0x2500 + [char]0x2500 + ' '
-$guide = '   ' + [char]0x2502 + '   '
 
 function Get-RelativeDirectory($directory) {
     $relative = $directory.Substring($target.Length)
@@ -94,147 +89,65 @@ function Get-RelativeDirectory($directory) {
     $relative
 }
 
-function New-FileListItem($file, $date, $relative, $filePath, [bool]$showCopy = $false) {
-    $directoryPath = ConvertTo-ClickPath $file.DirectoryName
-    $copyButton = ''
-    if ($showCopy) {
-        $encodedPath = ConvertTo-HtmlText $file.FullName
-        $copyButton = ' <button type="button" class="copy-path" title="ファイルのフルパスをコピー" data-path="' +
-            $encodedPath + '" onclick="copyFilePath(this)">パスをコピー</button>'
-    }
-    '<li ' + $clickableRow + '><a class="file-b" href="#" onclick="openFile(''' + $filePath +
-        ''');return false;">' + (ConvertTo-HtmlText $file.Name) +
-        '</a> <span class="meta">(' + $date +
-        ')</span> <a class="loc" href="#" onclick="openDir(''' + $directoryPath +
-        ''');return false;">[&#128193; 格納先: ' + (ConvertTo-HtmlText $relative) + ']</a>' + $copyButton + '</li>'
-}
-
-function Get-EditingFileNames($directory, $items) {
-    # Excelの所有者ファイルを手掛かりにする。元ファイルは開かない。
-    $workbooks = @(
-        $items | Where-Object {
-            -not $_.PSIsContainer -and
-            $_.Name -notlike '~$*' -and
-            $_.Extension -in '.xls', '.xlsx', '.xlsm', '.xlsb'
-        }
-    )
-    if ($workbooks.Count -eq 0) { return }
-
-    # 同じフォルダに実在するブックだけを候補にし、両方の名前形式を照合する。
-    $byLockName = @{}
-    foreach ($book in $workbooks) {
-        $names = @('~$' + $book.Name)
-        if ($book.BaseName.Length -gt 2) {
-            $names += '~$' + $book.Name.Substring(2)
-        }
-        foreach ($name in $names) {
-            if (-not $byLockName.ContainsKey($name)) { $byLockName[$name] = @() }
-            $byLockName[$name] += $book.Name
-        }
-    }
-
-    $shown = @{}
-    $locks = Get-ChildItem -LiteralPath $directory -Filter '~$*' -File -Force -ErrorAction SilentlyContinue
-    foreach ($lock in $locks) {
-        $matchesForLock = $byLockName[$lock.Name]
-        if ($null -ne $matchesForLock -and $matchesForLock.Count -eq 1) {
-            $name = $matchesForLock[0]
-            if (-not $shown.ContainsKey($name)) {
-                $shown[$name] = $true
-                $name
-            }
-        }
-    }
-}
-
-function Get-TreeLines($directory, $prefix, [int]$depth = 0) {
-    # 通常ツリーの対象・並び順は従来のまま。
+function Add-TreeRows($directory, [int]$parent = -1, [int]$depth = 0) {
+    # [親番号, 名前, 種別フラグ, 更新日時(ファイルのみ)]。親は必ず先に出力する。
+    # フラグ: 1=フォルダ、2=最後の兄弟、4=新規、8=更新。
     $scanErrors = @()
     $items = @(
         Get-ChildItem -LiteralPath $directory -ErrorAction SilentlyContinue -ErrorVariable scanErrors |
-            Where-Object { $_.Name -notlike 'FolderFileTree*' } |
+            Where-Object {
+                $_.Name -notlike 'FolderFileTree*' -and
+                -not ($_.Attributes -band [System.IO.FileAttributes]::Hidden)
+            } |
             Sort-Object @{ Expression = { $_.PSIsContainer }; Descending = $false }, Name
     )
     if ($reopen -and $depth -eq 0 -and $scanErrors.Count -ne 0) {
         throw 'Cannot read the report folder.'
     }
-    $editingNames = @(Get-EditingFileNames $directory $items)
-
     for ($index = 0; $index -lt $items.Count; $index++) {
         $item = $items[$index]
-        if ($index -eq $items.Count - 1) {
-            $branch = '   ' + $lastBranch
-            $nextPrefix = $prefix + '       '
-        } else {
-            $branch = '   ' + $midBranch
-            $nextPrefix = $prefix + $guide
-        }
+        $rowId = $rows.Count
+        $flags = if ($index -eq ($items.Count - 1)) { 2 } else { 0 }
+        $name = ConvertTo-DataString $item.Name
 
-        $path = ConvertTo-ClickPath $item.FullName
         if ($item.PSIsContainer) {
-            $folderKey = ConvertTo-HtmlText $item.FullName
-            '<div ' + $clickableRow + ' data-depth="' + $depth + '" data-folder="' + $folderKey + '">' +
-                $prefix + $branch + '<button type="button" class="folder-toggle" aria-label="配下を折りたたむ">▼</button> ' +
-                '<a class="dir" href="#" onclick="openDir(''' +
-                $path + ''');return false;">[' + (ConvertTo-HtmlText $item.Name) + ']</a></div>'
-            Get-TreeLines $item.FullName $nextPrefix ($depth + 1)
+            $rows.Add(('[' + $parent + ',' + $name + ',' + ($flags -bor 1) + ']'))
+            Add-TreeRows $item.FullName $rowId ($depth + 1)
             continue
         }
 
         $date = $item.LastWriteTime.ToString('yyyy/MM/dd HH:mm')
-        $badge = ''
-        if ($last -ne $null) {
+        if ($null -ne $last -and ($item.CreationTime -gt $last -or $item.LastWriteTime -gt $last)) {
             $relative = Get-RelativeDirectory $item.DirectoryName
             $consoleLine = '  ・' + $escape + '[1;97m' + $item.Name + $escape + '[0m ' +
                 $escape + '[90m(' + $date + ')  [格納先: ' + $relative + ']' + $escape + '[0m'
             if ($item.CreationTime -gt $last) {
-                $script:addedConsole += $consoleLine
-                $created = '作成: ' + $item.CreationTime.ToString('yyyy/MM/dd HH:mm')
-                $script:addedHtml += [pscustomobject]@{
+                $flags = $flags -bor 4
+                $addedConsole.Add($consoleLine)
+                $added.Add([pscustomobject]@{
                     Timestamp = $item.CreationTime
-                    Sequence = $script:addedHtml.Count
-                    Html = (New-FileListItem $item $created $relative $path $true)
-                }
-                $badge = ' <span class="badge new">NEW</span>'
-            } elseif ($item.LastWriteTime -gt $last) {
-                $script:updatedConsole += $consoleLine
-                $script:updatedHtml += [pscustomobject]@{
+                    Id = $rowId
+                })
+            } else {
+                $flags = $flags -bor 8
+                $updatedConsole.Add($consoleLine)
+                $updated.Add([pscustomobject]@{
                     Timestamp = $item.LastWriteTime
-                    Sequence = $script:updatedHtml.Count
-                    Html = (New-FileListItem $item $date $relative $path $true)
-                }
-                $badge = ' <span class="badge upd">更新</span>'
+                    Id = $rowId
+                })
             }
         }
-
-        if ($editingNames -contains $item.Name) {
-            $editingRelative = Get-RelativeDirectory $item.DirectoryName
-            $script:editingHtml += (New-FileListItem $item $date $editingRelative $path)
-        }
-
-        $fileName = ConvertTo-HtmlText $item.Name
-        '<div ' + $clickableRow + ' data-depth="' + $depth + '" data-name="' + $fileName + '">' + $prefix + $branch +
-            '<a class="file" href="#" onclick="openFile(''' +
-            $path + ''');return false;">' + $fileName +
-            '</a> <span class="meta">(' + $date + ')</span>' + $badge + '</div>'
+        $rows.Add(('[' + $parent + ',' + $name + ',' + $flags + ',' + (ConvertTo-DataString $date) + ']'))
     }
 }
 
-function ConvertTo-ListHtml($rows) {
-    if ($rows.Count -eq 0) { return '<p class="meta">なし</p>' }
-    '<ul>' + ($rows -join '') + '</ul>'
-}
-
-function ConvertTo-NewestListHtml($rows) {
-    # 日時の値で比較。同時刻の場合は元のツリー走査順を維持する。
-    $ordered = @(
-        $rows | Sort-Object @{ Expression = { $_.Timestamp }; Descending = $true }, Sequence |
-            ForEach-Object { $_.Html }
-    )
-    ConvertTo-ListHtml $ordered
-}
-
-$treeHtml = (Get-TreeLines $target '') -join ''
+Add-TreeRows $target
+$addedData = @($added | Sort-Object @{ Expression = { $_.Timestamp }; Descending = $true }, Id | ForEach-Object {
+    '[' + $_.Id + ',' + (ConvertTo-DataString ('作成: ' + $_.Timestamp.ToString('yyyy/MM/dd HH:mm'))) + ']'
+})
+$updatedData = @($updated | Sort-Object @{ Expression = { $_.Timestamp }; Descending = $true }, Id | ForEach-Object { $_.Id })
+$reportData = '[[' + ($rows -join ',') + '],[' + ($addedData -join ',') + '],[' +
+    ($updatedData -join ',') + ']]'
 $changeConsole = @()
 
 if ($last -eq $null) {
@@ -248,7 +161,7 @@ if ($last -eq $null) {
     if ($addedConsole.Count -eq 0) {
         $changeConsole += ($escape + '[90m  なし' + $escape + '[0m')
     } else {
-        $changeConsole += $addedConsole
+        $changeConsole += $addedConsole.ToArray()
     }
 
     $changeConsole += ''
@@ -256,25 +169,17 @@ if ($last -eq $null) {
     if ($updatedConsole.Count -eq 0) {
         $changeConsole += ($escape + '[90m  なし' + $escape + '[0m')
     } else {
-        $changeConsole += $updatedConsole
+        $changeConsole += $updatedConsole.ToArray()
     }
 
     $changeHtml = '<div class="box add"><h3>【前回出力 (' + $timestamp +
-        ') からの追加ファイル】</h3>' + (ConvertTo-NewestListHtml $addedHtml) + '</div>' +
+        ') からの追加ファイル】</h3>' + $(if ($added.Count -gt 0) { '<div id="added-list"></div>' } else { '<p class="meta">なし</p>' }) + '</div>' +
         '<div class="box upd"><h3>【前回出力 (' + $timestamp +
-        ') からの更新ファイル】</h3>' + (ConvertTo-NewestListHtml $updatedHtml) + '</div>'
-}
-
-# 初回かどうかに関係なく、該当するときだけHTAの先頭に出す。
-$editingSection = ''
-if ($editingHtml.Count -gt 0) {
-    $editingSection = '<div class="box edit"><h3>【編集中の可能性あり】</h3>' +
-        '<p class="meta">Excelの一時ファイルを検知しました。閉じた後に残ったものも含まれる場合があります。</p>' +
-        (ConvertTo-ListHtml $editingHtml) + '</div>'
+        ') からの更新ファイル】</h3>' + $(if ($updated.Count -gt 0) { '<div id="updated-list"></div>' } else { '<p class="meta">なし</p>' }) + '</div>'
 }
 
 # HTML出力。ツリーの空白は表示に使うため、余分な字下げを加えない。
-$rootPath = ConvertTo-ClickPath $target
+$rootText = ConvertTo-HtmlText $target
 $css = @'
 body{font-family:Meiryo,sans-serif;background:#f8fafc;color:#1e293b;padding:24px;line-height:1.6}
 h1{font-size:18px;margin:22px 0 10px 0}
@@ -304,6 +209,9 @@ a.file-b:hover{color:#0284c7;text-decoration:underline}
 .box.edit{border-left-color:#6366f1}
 .box.edit h3{color:#4338ca}
 .tree-lines{display:inline-block;min-width:100%;vertical-align:top}
+.tree-row{display:table;width:100%;table-layout:auto}
+.tree-lead,.tree-link-region{display:table-cell;vertical-align:middle;white-space:pre}
+.tree-lead{width:1px}
 .click-row{cursor:pointer}
 .click-row:hover{background:#e0f2fe;box-shadow:inset 3px 0 #38bdf8}
 .click-row a:focus{outline:2px solid #0284c7}
@@ -321,6 +229,17 @@ a.loc:active{background:#bae6fd}
 .file-search-clear:active{background:#bae6fd}
 .file-search-input:focus,.file-search-clear:focus{outline:2px solid #0284c7}
 .file-search-status{margin-left:8px;font-size:13px}
+.file-search-scope{display:inline;margin-left:8px;font-size:13px;word-wrap:break-word}
+.scope-find,.scope-spacer{display:inline-block;box-sizing:border-box;width:24px;margin-right:4px;vertical-align:middle}
+.scope-find{position:relative;height:19px;background:#f0f9ff;border:1px solid #bae6fd;border-radius:4px;color:#0369a1;cursor:pointer}
+.scope-find:hover{background:#bae6fd;border-color:#0284c7}
+.scope-find[aria-pressed="true"]{background:#facc15;border-color:#854d0e}
+.scope-find[aria-pressed="true"] .scope-lens{border-color:#854d0e}
+.scope-find[aria-pressed="true"] .scope-handle{background:#854d0e}
+.scope-find:focus{outline:2px solid #0284c7}
+.scope-lens,.scope-handle{position:absolute;display:block;pointer-events:none}
+.scope-lens{left:5px;top:3px;width:6px;height:6px;border:2px solid #0369a1;border-radius:50%}
+.scope-handle{left:13px;top:11px;width:6px;height:2px;background:#0369a1;transform:rotate(45deg);transform-origin:left center}
 .file-refresh{margin:0 0 12px}
 .file-refresh-button{font-family:Meiryo,sans-serif;font-size:13px;font-weight:bold;padding:5px 11px;border:1px solid #0284c7;border-radius:4px;background:#f0f9ff;color:#0369a1;cursor:pointer}
 .file-refresh-button:hover{background:#e0f2fe}
@@ -348,12 +267,14 @@ a.loc:active{background:#bae6fd}
 @media print{
     html.toolbar-pinned,html.toolbar-pinned body{overflow:visible !important;height:auto !important}
     body{margin:0;padding:0;background:#fff;color:#000}
-    #report-toolbar,#screen-only-report,.folder-toggle{display:none !important}
+    #report-toolbar,#screen-only-report,.folder-toggle,.scope-find,.scope-spacer{display:none !important}
     #report-scroll,.toolbar-pinned #report-scroll{position:static !important;overflow:visible !important;width:auto;height:auto;padding:0}
     #print-tree-heading{display:block;margin:0 0 8pt;color:#000;font-size:12pt;font-weight:bold;word-wrap:break-word}
     #print-tree-query.has-query{display:block;white-space:pre-wrap;word-wrap:break-word;margin:0 0 8pt;font-size:10pt;color:#000}
     .tree{overflow:visible;padding:0;background:transparent;box-shadow:none;border:0;font-size:9pt;line-height:1.4;white-space:pre-wrap;word-wrap:break-word}
     .tree-lines{display:block;min-width:0;width:auto}
+    .tree-row{display:block;width:auto;page-break-inside:avoid;break-inside:avoid}
+    .tree-lead,.tree-link-region{display:inline;white-space:inherit}
     .tree-lines .click-row{page-break-inside:avoid;break-inside:avoid;cursor:default}
     .tree-lines .click-row:hover,.tree-lines .click-row.focused-row,.tree-lines .click-row:active{background:transparent;box-shadow:none}
     .tree a,.tree a:focus,.tree .meta,.tree .badge,.tree .file-search-match{color:#000;background:transparent;outline:none;text-decoration:none}
@@ -369,26 +290,252 @@ function setFocusedRow(row, focused) {
 var searchUI;
 var foldedFolders = {};
 
-function buildTreeIndex(rows) {
-    var index = [], parents = [];
-    for (var i = 0; i < rows.length; i++) {
-        var row = rows[i], depth = parseInt(row.getAttribute("data-depth"), 10);
-        var name = row.getAttribute("data-name");
-        var links = row.getElementsByTagName("a");
-        var buttons = row.getElementsByTagName("button");
-        index.push({
-            row: row, parent: depth === 0 ? -1 : parents[depth - 1],
-            name: name, lower: name === null ? null : name.toLowerCase(),
-            key: name === null ? "$" + row.getAttribute("data-folder").toLowerCase() : null,
-            link: links[0], toggle: name === null ? buttons[0] : null
-        });
-        if (name === null) { parents[depth] = i; }
+function folderRow(item) {
+    return (item[2] & 1) !== 0;
+}
+
+function fullPath(id) {
+    var parts = [], rows = searchUI.rows;
+    for (; id >= 0; id = rows[id][0]) { parts.push(rows[id][1]); }
+    parts.reverse();
+    return searchUI.root + (parts.length ? "\\" + parts.join("\\") : "");
+}
+
+function configureRow(row) {
+    row.className = "click-row";
+    row.onclick = function (ev) { openRow(ev, row); };
+    row.onfocusin = function () { setFocusedRow(row, true); };
+    row.onfocusout = function () { setFocusedRow(row, false); };
+}
+
+function textElement(tag, className, value) {
+    var element = document.createElement(tag);
+    element.className = className;
+    if (value !== "") { element.appendChild(document.createTextNode(value)); }
+    return element;
+}
+
+function pathLink(className, value, id, directory) {
+    var link = textElement("a", className, value);
+    link.href = "#";
+    link.onclick = function () {
+        if (directory) { openDir(fullPath(id)); }
+        else { openFile(fullPath(id)); }
+        return false;
+    };
+    return link;
+}
+
+function makeScopeButton(ui, id) {
+    var label = "このフォルダの配下を検索";
+    var button = textElement("button", "scope-find", "");
+    button.type = "button";
+    button.title = label;
+    button.setAttribute("aria-label", label + ": " + ui.rows[id][1]);
+    button.setAttribute("aria-pressed", ui.scope === id ? "true" : "false");
+    button.appendChild(textElement("span", "scope-lens", ""));
+    button.appendChild(textElement("span", "scope-handle", ""));
+    button.onclick = function () { setSearchScope(id); };
+    return button;
+}
+
+function makeTreeRow(ui, id, query, match) {
+    var item = ui.rows[id], name = item[1], segments = [];
+    var row = textElement("div", "tree-row", "");
+    var lead = textElement("span", "tree-lead", "");
+    var linkRegion = document.createElement("span");
+    configureRow(linkRegion);
+    linkRegion.className += " tree-link-region";
+    for (var p = item[0]; p >= 0; p = ui.rows[p][0]) {
+        segments.push((ui.rows[p][2] & 2) ? "       " : "   \u2502   ");
     }
-    for (var j = 0; j < index.length; j++) {
-        var parent = index[j].parent;
-        if (parent >= 0) { index[parent].hasChildren = true; }
+    segments.reverse();
+    lead.appendChild(folderRow(item) ? makeScopeButton(ui, id) : textElement("span", "scope-spacer", ""));
+    lead.appendChild(document.createTextNode(segments.join("") +
+        ((item[2] & 2) ? "   \u2514\u2500\u2500 " : "   \u251c\u2500\u2500 ")));
+    if (folderRow(item)) {
+        var expanded = !!query || isExpanded(ui, id);
+        var button = textElement("button", "folder-toggle", expanded ? "\u25bc" : "\u25b6");
+        button.type = "button";
+        button.disabled = !!query || !ui.hasChildren[id];
+        button.setAttribute("aria-expanded", expanded ? "true" : "false");
+        button.setAttribute("aria-label", expanded ? "配下を折りたたむ" : "配下を展開する");
+        button.id = "folder-toggle-" + id;
+        button.onclick = function () {
+            foldedFolders[id] = isExpanded(ui, id);
+            ui.keepFocus = id;
+            updateSearch(true);
+        };
+        lead.appendChild(button);
+        lead.appendChild(document.createTextNode(" "));
+        linkRegion.appendChild(pathLink("dir", "[" + name + "]", id, true));
+    } else {
+        var link = pathLink("file", name, id, false);
+        if (match >= 0) { setLinkHighlight(link, name, query, match); }
+        linkRegion.appendChild(link);
+        linkRegion.appendChild(document.createTextNode(" "));
+        linkRegion.appendChild(textElement("span", "meta", "(" + item[3] + ")"));
+        if (item[2] & 4) { linkRegion.appendChild(textElement("span", "badge new", "NEW")); }
+        if (item[2] & 8) { linkRegion.appendChild(textElement("span", "badge upd", "更新")); }
     }
-    return index;
+    row.appendChild(lead);
+    row.appendChild(linkRegion);
+    return row;
+}
+
+function isExpanded(ui, id) {
+    return foldedFolders[id] === undefined ? ui.defaultExpanded : !foldedFolders[id];
+}
+
+// 検索・表示対象の判定は全件のデータで行い、DOM は可視行だけを作る。
+function renderTree(ui, query) {
+    var rows = ui.rows, matchAt = [], hits = [], shown = [], visible = [], count = 0, i, p;
+    var scope = query ? ui.scope : -1;
+    var first = scope + 1, endRow = scope < 0 ? rows.length : ui.subtreeEnd[scope];
+    if (query) {
+        // Each subtree is a contiguous range, so a scoped query never inspects sibling branches.
+        for (i = endRow - 1; i >= first; i--) {
+            p = rows[i][0];
+            var start = folderRow(rows[i]) ? -1 : rows[i][1].toLowerCase().indexOf(query);
+            if (start >= 0) { matchAt[i] = start; hits[i] = true; count++; }
+            if (hits[i] && p >= 0) { hits[p] = true; }
+        }
+    }
+    if (count && scope >= 0) {
+        // Keep the selected folder and its ancestors so matches still have context.
+        for (p = scope; p >= 0; p = rows[p][0]) { visible.push(p); }
+        visible.reverse();
+    }
+    for (i = first; i < endRow; i++) {
+        p = rows[i][0];
+        shown[i] = query ? !!hits[i] : p < 0 || (shown[p] && isExpanded(ui, p));
+        if (shown[i]) { visible.push(i); }
+    }
+    var version = ++ui.version, cursor = 0, keep = ui.keepFocus;
+    ui.keepFocus = undefined;
+    ui.pane.innerHTML = "";
+    ui.rendering = true;
+    var label = query ? (count ? "一致: " + count + "件" : "一致するファイルはありません") :
+        (rows.length > 2000 ? "全 " + rows.length + " 項目。" : "");
+    function appendBatch() {
+        if (ui.version !== version) { return; }
+        var fragment = document.createDocumentFragment();
+        var end = Math.min(cursor + 250, visible.length), restoreFocus = false;
+        for (; cursor < end; cursor++) {
+            var id = visible[cursor];
+            fragment.appendChild(makeTreeRow(ui, id, query, matchAt[id]));
+            if (id === keep) { restoreFocus = true; }
+        }
+        ui.pane.appendChild(fragment);
+        if (restoreFocus &&
+                (!document.activeElement || document.activeElement === document.body)) {
+            var control = document.getElementById("folder-toggle-" + keep);
+            if (control) { control.focus(); }
+        }
+        ui.rendering = cursor < visible.length;
+        ui.status.innerText = label + (ui.rendering ? " 表示中…" : "");
+        syncPinnedToolbar();
+        if (ui.rendering) { window.setTimeout(appendBatch, 0); }
+        else {
+            var printStatus = document.getElementById("file-print-status");
+            if (printStatus && printStatus.innerText === "一覧の表示後に印刷してください。") {
+                printStatus.innerText = "";
+            }
+        }
+    }
+    appendBatch();
+    return count;
+}
+
+function fillHistoryList(containerId, items, kind) {
+    var pane = document.getElementById(containerId);
+    if (!pane || !items.length) { return; }
+    var ul = document.createElement("ul"), cursor = 0;
+    pane.appendChild(ul);
+    function appendBatch() {
+        var end = Math.min(cursor + 250, items.length), frag = document.createDocumentFragment();
+        for (; cursor < end; cursor++) {
+            var id = kind === 1 ? items[cursor][0] : items[cursor];
+            var item = searchUI.rows[id], li = document.createElement("li");
+            configureRow(li);
+            li.appendChild(pathLink("file-b", item[1], id, false));
+            li.appendChild(document.createTextNode(" "));
+            li.appendChild(textElement("span", "meta", "(" + (kind === 1 ? items[cursor][1] : item[3]) + ")"));
+            var parent = item[0], rel = parent < 0 ? "\\(直下)" : fullPath(parent).substring(searchUI.root.length);
+            li.appendChild(pathLink("loc", "[\ud83d\udcc1 格納先: " + rel + "]", parent, true));
+            var button = textElement("button", "copy-path", "パスをコピー");
+            button.type = "button";
+            button.title = "ファイルのフルパスをコピー";
+            button.setAttribute("data-index", String(id));
+            button.onclick = function () { copyFilePath(fullPath(parseInt(this.getAttribute("data-index"), 10))); };
+            li.appendChild(button);
+            frag.appendChild(li);
+        }
+        ul.appendChild(frag);
+        if (cursor < items.length) { window.setTimeout(appendBatch, 0); }
+    }
+    appendBatch();
+}
+
+function setAllFolders(expand) {
+    if (!searchUI || searchUI.query || !searchUI.hasFolders) { return; }
+    if (expand && searchUI.rows.length > 10000 &&
+            !window.confirm("全 " + searchUI.rows.length +
+                " 項目を表示します。時間がかかることがあります。すべて開きますか？")) {
+        return;
+    }
+    searchUI.defaultExpanded = expand;
+    foldedFolders = {};
+    updateSearch(true);
+}
+
+function syncBulkFolderButtons() {
+    var open = document.getElementById("folders-open-all");
+    var close = document.getElementById("folders-close-all");
+    if (!open || !close) { return; }
+    var filtering = searchUI && !!searchUI.query;
+    open.disabled = close.disabled = !searchUI || !searchUI.hasFolders || filtering;
+    open.title = close.title = filtering ? "検索を解除すると一括開閉できます。" : "";
+}
+
+function initFileSearch() {
+    var tree = document.getElementById("file-tree-rows");
+    var input = document.getElementById("file-search");
+    var status = document.getElementById("file-search-status");
+    var clear = document.getElementById("file-search-clear");
+    var toolbar = document.getElementById("file-search-bar");
+    var data = document.getElementById("file-tree-data");
+    var root = document.getElementById("root-folder");
+    var scopeLabel = document.getElementById("file-search-scope");
+    var scopeReset = document.getElementById("file-search-scope-reset");
+    if (!tree || !input || !status || !clear || !toolbar || !data || !root || !scopeLabel || !scopeReset) { return; }
+    toolbar.style.display = "block";
+    try {
+        var report = JSON.parse(data.text || data.textContent || data.innerHTML);
+        data.parentNode.removeChild(data);
+        var rows = report[0], hasChildren = [], subtreeEnd = [], hasFolders = false;
+        for (var i = rows.length - 1; i >= 0; i--) {
+            var parent = rows[i][0];
+            if (subtreeEnd[i] === undefined) { subtreeEnd[i] = i + 1; }
+            if (parent >= 0) {
+                hasChildren[parent] = true;
+                if (subtreeEnd[parent] === undefined) { subtreeEnd[parent] = subtreeEnd[i]; }
+            }
+            if (folderRow(rows[i])) { hasFolders = true; }
+        }
+        searchUI = {rows:rows,hasChildren:hasChildren,subtreeEnd:subtreeEnd,root:root.getAttribute("data-root"),
+            input:input,status:status,pane:tree,query:null,version:0,scope:-1,scopePath:"",
+            scopeLabel:scopeLabel,scopeReset:scopeReset,hasFolders:hasFolders,defaultExpanded:rows.length <= 2000};
+        root.onclick = function () { openDir(fullPath(-1)); return false; };
+        input.oninput = input.onkeyup = input.oncompositionend = function () { updateSearch(false); };
+        clear.onclick = clearFileSearch;
+        scopeReset.onclick = function () { setSearchScope(-1); };
+        updateSearch(true);
+        fillHistoryList("added-list", report[1], 1);
+        fillHistoryList("updated-list", report[2], 2);
+    } catch (error) {
+        status.innerText = "一覧データを読み込めませんでした。";
+    }
 }
 
 function setLinkHighlight(link, name, query, start) {
@@ -410,37 +557,15 @@ function setLinkHighlight(link, name, query, start) {
     link.appendChild(document.createTextNode(name.substring(cursor)));
 }
 
-function renderTree(ui, query) {
-    var rows = ui.index, hits = [], matchAt = [], shown = [], count = 0;
-    for (var i = rows.length - 1; i >= 0; i--) {
-        var item = rows[i];
-        var start = query && item.lower !== null ? item.lower.indexOf(query) : -1;
-        matchAt[i] = start;
-        if (start >= 0) { hits[i] = true; count++; }
-        if (hits[i] && item.parent >= 0) { hits[item.parent] = true; }
-    }
-    for (var j = 0; j < rows.length; j++) {
-        var entry = rows[j], p = entry.parent;
-        shown[j] = query ? !!hits[j] : p < 0 || (shown[p] && !foldedFolders[rows[p].key]);
-        entry.row.style.display = shown[j] ? "" : "none";
-        if (entry.toggle) {
-            var expanded = !!query || !foldedFolders[entry.key];
-            entry.toggle.disabled = !!query || !entry.hasChildren;
-            entry.toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
-            entry.toggle.setAttribute("aria-label", expanded ? "配下を折りたたむ" : "配下を展開する");
-            entry.toggle.innerText = expanded ? "▼" : "\u25B6";
-        }
-        if (entry.name !== null && entry.highlight !== matchAt[j] + ":" + query) {
-            if (matchAt[j] >= 0 || entry.marked) {
-                setLinkHighlight(entry.link, entry.name, query, matchAt[j]);
-            }
-            entry.marked = matchAt[j] >= 0;
-            entry.highlight = matchAt[j] + ":" + query;
-        }
-    }
-    ui.status.innerText = query ? (count ? "一致: " + count + "件" : "一致するファイルはありません") : "";
-    syncPinnedToolbar();
-    return count;
+function setSearchScope(id) {
+    var ui = searchUI;
+    if (!ui || (id >= 0 && (!ui.rows[id] || !folderRow(ui.rows[id])))) { return; }
+    ui.scope = id;
+    ui.scopePath = id < 0 ? "" : fullPath(id).substring(ui.root.length + 1);
+    ui.scopeLabel.innerText = "検索範囲: " + (id < 0 ? "全体" : ui.scopePath);
+    ui.scopeReset.style.display = id < 0 ? "none" : "";
+    ui.input.focus();
+    updateSearch(true);
 }
 
 function updateSearch(force) {
@@ -450,10 +575,12 @@ function updateSearch(force) {
     var printQuery = document.getElementById("print-tree-query");
     if (printQuery) {
         printQuery.className = typed ? "has-query" : "";
-        printQuery.innerText = typed ? "検索キーワード: " + typed : "";
+        printQuery.innerText = typed ? "検索キーワード: " + typed +
+            (searchUI.scopePath ? "\n検索範囲: " + searchUI.scopePath : "") : "";
     }
     if (!force && query === searchUI.query) { return; }
     searchUI.query = query;
+    syncBulkFolderButtons();
     renderTree(searchUI, query);
 }
 
@@ -462,34 +589,6 @@ function clearFileSearch() {
     searchUI.input.value = "";
     updateSearch(false);
     searchUI.input.focus();
-}
-
-function initFileSearch(value) {
-    var tree = document.getElementById("file-tree-rows");
-    var input = document.getElementById("file-search");
-    var status = document.getElementById("file-search-status");
-    var clear = document.getElementById("file-search-clear");
-    var toolbar = document.getElementById("file-search-bar");
-    if (!tree || !input || !status || !clear || !toolbar) { return; }
-    searchUI = {index:buildTreeIndex(tree.children),input:input,status:status,query:null};
-    input.value = value || "";
-    input.oninput = input.onkeyup = input.oncompositionend = function () { updateSearch(false); };
-    clear.onclick = clearFileSearch;
-    for (var i = 0; i < searchUI.index.length; i++) {
-        var entry = searchUI.index[i];
-        if (entry.toggle) {
-            entry.toggle.setAttribute("data-index", String(i));
-            entry.toggle.onclick = function () {
-                var current = searchUI.index[parseInt(this.getAttribute("data-index"), 10)];
-                if (current && current.hasChildren && !searchUI.query) {
-                    foldedFolders[current.key] = !foldedFolders[current.key];
-                    updateSearch(true);
-                }
-            };
-        }
-    }
-    updateSearch(true);
-    toolbar.style.display = "block";
 }
 
 function handleFileKeys(ev) {
@@ -508,8 +607,7 @@ function handleFileKeys(ev) {
     return false;
 }
 
-function copyFilePath(button) {
-    var path = button.getAttribute("data-path");
+function copyFilePath(path) {
     var status = document.getElementById("file-copy-status");
     var fallback = document.getElementById("file-copy-fallback");
     var input = document.getElementById("file-copy-value");
@@ -602,9 +700,14 @@ function printVisibleTree() {
     var status = document.getElementById("file-print-status");
     if (!pane || !status) { return; }
     updateSearch(false);
+    if (searchUI && searchUI.rendering) {
+        status.innerText = "一覧の表示後に印刷してください。";
+        syncPinnedToolbar();
+        return;
+    }
     var rows = pane.children;
     for (var i = 0; i < rows.length; i++) {
-        // Search and branch toggles hide rows inline. Print styles preserve that state.
+        // Only currently visible rows are mounted; print includes rows below the scroll area.
         if (rows[i].style.display !== "none") {
             status.innerText = "";
             syncPinnedToolbar();
@@ -648,6 +751,8 @@ document.onkeydown = handleFileKeys;
 $refreshHtml = '<div class="file-refresh"><button id="file-refresh" class="file-refresh-button" type="button" data-bat="' +
     (ConvertTo-HtmlText $env:SELF) + '" onclick="refreshReport(this)">最新化</button>' +
     '<button id="file-print" class="file-refresh-button file-print-button" type="button" onclick="printVisibleTree()">ツリーを印刷</button>' +
+    ' <button id="folders-close-all" class="file-refresh-button" type="button" disabled onclick="setAllFolders(false)">すべて閉じる</button>' +
+    ' <button id="folders-open-all" class="file-refresh-button" type="button" disabled onclick="setAllFolders(true)">すべて開く</button>' +
     '<span id="file-refresh-status" class="file-search-status" role="status" aria-live="polite"></span>' +
     '<span id="file-print-status" class="file-search-status" role="status" aria-live="polite"></span></div>'
 
@@ -658,20 +763,22 @@ $searchHtml = '<div id="file-search-bar" class="file-search-bar">' +
     '<label class="file-search-label" for="file-search">ファイル名検索</label>' +
     '<input id="file-search" class="file-search-input" type="text" autocomplete="off" placeholder="ツリーを絞り込む">' +
     '<button id="file-search-clear" class="file-search-clear" type="button">クリア</button>' +
-    '<span id="file-search-status" class="file-search-status" role="status" aria-live="polite"></span></div>'
+    '<span id="file-search-status" class="file-search-status" role="status" aria-live="polite"></span>' +
+    '<span id="file-search-scope" class="file-search-scope" role="status" aria-live="polite">検索範囲: 全体</span>' +
+    ' <button id="file-search-scope-reset" class="file-search-clear" type="button" style="display:none">全体に戻す</button></div>'
 
 $html = '<!DOCTYPE html><html><head><meta http-equiv="X-UA-Compatible" content="IE=edge">' +
     '<meta charset="UTF-8"><title>FolderFileTree</title>' +
     '<HTA:APPLICATION APPLICATIONNAME="FolderFileTree" SCROLL="yes" SINGLEINSTANCE="yes" WINDOWSTATE="maximize" />' +
     '<style>' + $css + '</style></head><body><div id="report-toolbar" role="region" aria-label="一覧の操作">' + $refreshHtml +
-    '<h1>&#128193; <a href="#" onclick="openDir(''' + $rootPath +
-    ''');return false;">' + (ConvertTo-HtmlText $target) + '</a></h1>' +
+    '<h1>&#128193; <a id="root-folder" href="#" data-root="' + $rootText + '">' + $rootText + '</a></h1>' +
     $searchHtml + '</div><div id="report-scroll" role="region" aria-label="変更履歴とファイル一覧" tabindex="0">' +
-    '<div id="screen-only-report">' + $copyHtml + $editingSection + $changeHtml + '</div>' +
-    '<div id="print-tree-heading">' + (ConvertTo-HtmlText $target) + '</div>' +
+    '<div id="screen-only-report">' + $copyHtml + $changeHtml + '</div>' +
+    '<div id="print-tree-heading">' + $rootText + '</div>' +
     '<div id="print-tree-query"></div>' +
     '<div id="file-tree" class="tree"><div id="file-tree-rows" class="tree-lines">' +
-    $treeHtml + '</div></div></div><script>' + $js + '</script></body></html>'
+    '</div></div></div><script id="file-tree-data" type="application/json">' + $reportData +
+    '</script><script>' + $js + '</script></body></html>'
 
 # 最新化のときだけ、閉じたHTAのファイルが解放されるまで短時間再試行する。
 if ($reopen) {
