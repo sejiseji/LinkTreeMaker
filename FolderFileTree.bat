@@ -343,6 +343,22 @@ a.loc:active{background:#bae6fd}
 .toolbar-pinned,.toolbar-pinned body{overflow:hidden}
 .toolbar-pinned #report-toolbar{position:fixed;top:0;left:0;right:0;z-index:2;box-sizing:border-box;overflow:auto;padding:10px 32px;background:#f8fafc;border-bottom:1px solid #cbd5e1;box-shadow:0 2px 6px rgba(15,23,42,.10)}
 .toolbar-pinned #report-scroll{position:fixed;left:0;right:0;bottom:0;overflow:auto;padding:12px 32px 24px}
+.file-print-button{margin-left:8px}
+#print-tree-heading,#print-tree-query{display:none}
+@media print{
+    html.toolbar-pinned,html.toolbar-pinned body{overflow:visible !important;height:auto !important}
+    body{margin:0;padding:0;background:#fff;color:#000}
+    #report-toolbar,#screen-only-report,.folder-toggle{display:none !important}
+    #report-scroll,.toolbar-pinned #report-scroll{position:static !important;overflow:visible !important;width:auto;height:auto;padding:0}
+    #print-tree-heading{display:block;margin:0 0 8pt;color:#000;font-size:12pt;font-weight:bold;word-wrap:break-word}
+    #print-tree-query.has-query{display:block;white-space:pre-wrap;word-wrap:break-word;margin:0 0 8pt;font-size:10pt;color:#000}
+    .tree{overflow:visible;padding:0;background:transparent;box-shadow:none;border:0;font-size:9pt;line-height:1.4;white-space:pre-wrap;word-wrap:break-word}
+    .tree-lines{display:block;min-width:0;width:auto}
+    .tree-lines .click-row{page-break-inside:avoid;break-inside:avoid;cursor:default}
+    .tree-lines .click-row:hover,.tree-lines .click-row.focused-row,.tree-lines .click-row:active{background:transparent;box-shadow:none}
+    .tree a,.tree a:focus,.tree .meta,.tree .badge,.tree .file-search-match{color:#000;background:transparent;outline:none;text-decoration:none}
+    .tree .meta,.tree .badge{font-size:8pt}
+}
 '@
 $js = @'
 function setFocusedRow(row, focused) {
@@ -429,7 +445,13 @@ function renderTree(ui, query) {
 
 function updateSearch(force) {
     if (!searchUI) { return; }
-    var query = searchUI.input.value.replace(/^\s+|\s+$/g, "").toLowerCase();
+    var typed = searchUI.input.value.replace(/^\s+|\s+$/g, "");
+    var query = typed.toLowerCase();
+    var printQuery = document.getElementById("print-tree-query");
+    if (printQuery) {
+        printQuery.className = typed ? "has-query" : "";
+        printQuery.innerText = typed ? "検索キーワード: " + typed : "";
+    }
     if (!force && query === searchUI.query) { return; }
     searchUI.query = query;
     renderTree(searchUI, query);
@@ -575,6 +597,26 @@ function refreshReport(button) {
     }
 }
 
+function printVisibleTree() {
+    var pane = document.getElementById("file-tree-rows");
+    var status = document.getElementById("file-print-status");
+    if (!pane || !status) { return; }
+    updateSearch(false);
+    var rows = pane.children;
+    for (var i = 0; i < rows.length; i++) {
+        // Search and branch toggles hide rows inline. Print styles preserve that state.
+        if (rows[i].style.display !== "none") {
+            status.innerText = "";
+            syncPinnedToolbar();
+            try { window.print(); }
+            catch (error) { status.innerText = "印刷ダイアログを開けませんでした。"; syncPinnedToolbar(); }
+            return;
+        }
+    }
+    status.innerText = "印刷する行がありません。検索条件を見直してください。";
+    syncPinnedToolbar();
+}
+
 function syncPinnedToolbar() {
     var root = document.documentElement;
     var toolbar = document.getElementById("report-toolbar");
@@ -605,7 +647,9 @@ document.onkeydown = handleFileKeys;
 
 $refreshHtml = '<div class="file-refresh"><button id="file-refresh" class="file-refresh-button" type="button" data-bat="' +
     (ConvertTo-HtmlText $env:SELF) + '" onclick="refreshReport(this)">最新化</button>' +
-    '<span id="file-refresh-status" class="file-search-status" role="status" aria-live="polite"></span></div>'
+    '<button id="file-print" class="file-refresh-button file-print-button" type="button" onclick="printVisibleTree()">ツリーを印刷</button>' +
+    '<span id="file-refresh-status" class="file-search-status" role="status" aria-live="polite"></span>' +
+    '<span id="file-print-status" class="file-search-status" role="status" aria-live="polite"></span></div>'
 
 $copyHtml = '<div class="file-copy-panel"><span id="file-copy-status" role="status" aria-live="polite"></span>' +
     '<div id="file-copy-fallback" style="display:none"><input id="file-copy-value" type="text" readonly aria-label="ファイルのフルパス"></div></div>'
@@ -623,7 +667,9 @@ $html = '<!DOCTYPE html><html><head><meta http-equiv="X-UA-Compatible" content="
     '<h1>&#128193; <a href="#" onclick="openDir(''' + $rootPath +
     ''');return false;">' + (ConvertTo-HtmlText $target) + '</a></h1>' +
     $searchHtml + '</div><div id="report-scroll" role="region" aria-label="変更履歴とファイル一覧" tabindex="0">' +
-    $copyHtml + $editingSection + $changeHtml +
+    '<div id="screen-only-report">' + $copyHtml + $editingSection + $changeHtml + '</div>' +
+    '<div id="print-tree-heading">' + (ConvertTo-HtmlText $target) + '</div>' +
+    '<div id="print-tree-query"></div>' +
     '<div id="file-tree" class="tree"><div id="file-tree-rows" class="tree-lines">' +
     $treeHtml + '</div></div></div><script>' + $js + '</script></body></html>'
 
